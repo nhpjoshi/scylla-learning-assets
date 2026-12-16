@@ -1,0 +1,92 @@
+# 3-node ScyllaDB cluster + a Node.js "app" container on the same network.
+#
+#   docker compose up -d                       # start the cluster (nodes join one after another)
+#   docker compose exec scylla-node1 nodetool status
+#   docker compose run --rm app npm install    # install deps inside Linux (driver ships Linux binaries)
+#   docker compose run --rm app npm run 00     # run a lesson
+#
+# Why does the app run in a container?
+#   The driver discovers every node by its *internal* IP (172.30.0.x) and opens connections to
+#   each node and each shard. Those IPs are reachable from inside this network, not from macOS /
+#   Windows hosts. Running the app here gives you the same topology view a real app in a VPC gets.
+
+x-scylla: &scylla
+  image: scylladb/scylla:2026.1
+  restart: unless-stopped
+  networks: [scylla-net]
+
+services:
+  scylla-node1:
+    <<: *scylla
+    container_name: scylla-node1
+    hostname: scylla-node1
+    # --smp 2  -> 2 shards (CPU cores) per node, so you can SEE shard-per-core in action
+    # --overprovisioned -> friendly to laptops (doesn't pin/busy-poll CPUs)
+    # --developer-mode  -> skips production I/O / kernel checks (local only!)
+    command: --seeds=scylla-node1 --smp 2 --memory 1G --overprovisioned 1 --developer-mode 1 --api-address 0.0.0.0
+    networks:
+      scylla-net:
+        ipv4_address: 172.30.0.11
+    healthcheck: &hc
+      test: ["CMD-SHELL", "cqlsh -e 'SELECT now() FROM system.local' >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  scylla-node2:
+    <<: *scylla
+    container_name: scylla-node2
+    hostname: scylla-node2
+    command: --seeds=scylla-node1 --smp 2 --memory 1G --overprovisioned 1 --developer-mode 1 --api-address 0.0.0.0
+    networks:
+      scylla-net:
+        ipv4_address: 172.30.0.12
+    healthcheck: *hc
+    depends_on:
+      scylla-node1: { condition: service_healthy }
+
+  scylla-node3:
+    <<: *scylla
+    container_name: scylla-node3
+    hostname: scylla-node3
+    command: --seeds=scylla-node1 --smp 2 --memory 1G --overprovisioned 1 --developer-mode 1 --api-address 0.0.0.0
+    networks:
+      scylla-net:
+        ipv4_address: 172.30.0.13
+    healthcheck: *hc
+    depends_on:
+      scylla-node2: { condition: service_healthy }
+
+  # The learning app. Only started on demand (profile "app") via `docker compose run`.
+  app: &app
+    image: node:22-bookworm-slim
+    profiles: ["app"]
+    working_dir: /app
+    volumes:
+      - ./:/app
+      - app_node_modules:/app/node_modules   # keep Linux node_modules separate from your host's
+    environment:
+      SCYLLA_CONTACT_POINTS: scylla-node1,scylla-node2,scylla-node3
+      SCYLLA_LOCAL_DC: datacenter1
+      SCYLLA_KEYSPACE: iot
+      DRIVER: ${DRIVER:-scylla}             # scylla (@scylladb/driver) | cassandra (cassandra-driver)
+      PORT: 3000
+    networks: [scylla-net]
+
+  # Lesson 09: the capstone HTTP API.  docker compose --profile app up api
+  api:
+    <<: *app
+    command: ["node", "src/09-api/server.js"]
+    ports:
+      - "3000:3000"
+
+networks:
+  scylla-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  app_node_modules:
